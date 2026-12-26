@@ -1,6 +1,8 @@
+package main
+
 import (
 	"crypto/sha256"
-	"uuid"
+	"github.com/google/uuid"
 	"time"
 	"sync"
 	"maps"
@@ -71,7 +73,7 @@ func (streamManager *StreamManager) createStreamLocked(labels map[string]string)
 	return stream
 }
 
-func (sm *StreamManager) GetOrCreateStream(labels map[string] string) * Stream {
+func (sm *StreamManager) GetOrCreateStream(labels map[string] string) *Stream {
 	sm.rw.Lock()
 	defer sm.rw.Unlock()
 

@@ -25,6 +25,7 @@ type StoredLog struct {
 	Ts     string            `json:"ts"`
 	Labels map[string]string `json:"labels"`
 	Msg    string            `json:"msg"`
+	StreamID string `json:"stream_id"`
 }
 
 var logIndex = NewInvertedIndex()
@@ -37,6 +38,8 @@ func main() {
 	}
 	defer storage.Close()
 
+	streamManager := NewStreamManager()
+
 	if err := logIndex.Rebuild("data"); err != nil {
 		fmt.Println("Failed to rebuild index:", err)
 	}
@@ -48,6 +51,7 @@ func main() {
 			var writeErr error
 
 			for _, s := range job.Req.Streams {
+				stream := streamManager.GetOrCreateStream(s.Stream)
 				for _, entry := range s.Values {
 					if len(entry) < 2 {
 						continue
@@ -56,6 +60,7 @@ func main() {
 						Ts:     entry[0],
 						Labels: s.Stream,
 						Msg:    entry[1],
+						StreamID: stream.ID,
 					}
 
 					line, err := json.Marshal(record)
