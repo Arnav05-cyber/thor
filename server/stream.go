@@ -77,7 +77,7 @@ func (sm *StreamManager) GetOrCreateStream(labels map[string] string) * Stream {
 
 	hashKey := hashLabels(labels)
 
-	if ok := findStreamLocked(hashKey); ok != nil {
+	if ok := sm.findStreamLocked(hashKey); ok != nil {
 		return ok
 	}
 
