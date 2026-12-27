@@ -39,6 +39,41 @@ func main() {
 	defer storage.Close()
 
 	streamManager := NewStreamManager()
+	walManager, err := NewWalManager("data/wal.jsonl")
+	if err != nil {
+		fmt.Println("Error in creating wal file")
+		return
+	}
+
+	defer walManager.Close()
+
+	uncommitedBatches, err := walManager.Recover()
+	if err != nil {
+		fmt.Println("Error in recovering")
+		return
+	}
+
+	for _, batch := range uncommitedBatches {
+		for _, log := range batch.Payload {
+			jsonData, err := json.Marshal(log)
+			if err != nil {
+				return 
+			}
+			_, err := storage.Write(jsonData)
+			if err != nil {
+				return
+			}
+		}
+
+		if err := storage.Sync(); err != nil {
+			return
+		}
+
+		if err := walManager.Commit(batch.BatchID.String()); err != nil {
+        fmt.Println("Error committing recovered batch:", err)
+        return
+    }
+	}
 
 	if err := logIndex.Rebuild("data"); err != nil {
 		fmt.Println("Failed to rebuild index:", err)
@@ -46,40 +81,51 @@ func main() {
 
 	logChannel := make(chan WriteJob, 100)
 
-	go func() {
-		for job := range logChannel {
-			var writeErr error
+go func() {
+	for job := range logChannel {
+		var writeErr error
+		var batch []StoredLog
 
-			for _, s := range job.Req.Streams {
-				stream := streamManager.GetOrCreateStream(s.Stream)
-				for _, entry := range s.Values {
-					if len(entry) < 2 {
-						continue
-					}
-					record := StoredLog{
-						Ts:     entry[0],
-						Labels: s.Stream,
-						Msg:    entry[1],
-						StreamID: stream.ID,
-					}
+		for _, s := range job.Req.Streams {
+			stream := streamManager.GetOrCreateStream(s.Stream)
 
-					line, err := json.Marshal(record)
-					if err != nil {
-						fmt.Println("Error in encoding:", err)
-						continue
-					}
+			for _, entry := range s.Values {
+				if len(entry) < 2 {
+					continue
+				}
 
-					loc, err := storage.Write(line)
+				record := StoredLog{
+					Ts:       entry[0],
+					Labels:   s.Stream,
+					Msg:      entry[1],
+					StreamID: stream.ID,
+				}
+
+				batch = append(batch, record)
+			}
+		}
+
+		if len(batch) > 0 {
+			batchId, err := walManager.Append(batch)
+			if err != nil {
+				writeErr = err
+			}
+
+			if writeErr == nil {
+				for _, val := range batch {
+					jsonData, err := json.Marshal(val)
 					if err != nil {
 						writeErr = err
-						fmt.Println("Failed to write log:", err)
 						break
 					}
 
-					logIndex.Add(loc, record.Msg)
-				}
-				if writeErr != nil {
-					break
+					loc, err := storage.Write(jsonData)
+					if err != nil {
+						writeErr = err
+						break
+					}
+
+					logIndex.Add(loc, val.Msg)
 				}
 			}
 
@@ -87,9 +133,14 @@ func main() {
 				writeErr = storage.Sync()
 			}
 
-			job.Done <- writeErr
+			if writeErr == nil {
+				writeErr = walManager.Commit(batchId)
+			}
 		}
-	}()
+
+		job.Done <- writeErr
+	}
+}()
 
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
