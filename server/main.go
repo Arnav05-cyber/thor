@@ -1,3 +1,4 @@
+
 package main
 
 import (
@@ -5,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+
+	"github.com/google/uuid"
 )
 
 type WriteJob struct {
@@ -22,10 +25,12 @@ type LokiStream struct {
 }
 
 type StoredLog struct {
-	Ts     string            `json:"ts"`
-	Labels map[string]string `json:"labels"`
-	Msg    string            `json:"msg"`
-	StreamID string `json:"stream_id"`
+	Ts         string            `json:"ts"`
+	Labels     map[string]string `json:"labels"`
+	Msg        string            `json:"msg"`
+	StreamID   string            `json:"stream_id"`
+	BatchID    string            `json:"batch_id"`
+	BatchIndex int               `json:"batch_index"`
 }
 
 var logIndex = NewInvertedIndex()
@@ -39,125 +44,152 @@ func main() {
 	defer storage.Close()
 
 	streamManager := NewStreamManager()
+
 	walManager, err := NewWalManager("data/wal.jsonl")
 	if err != nil {
-		fmt.Println("Error in creating wal file")
+		fmt.Println("Error in creating WAL file:", err)
 		return
 	}
-
 	defer walManager.Close()
 
-	uncommitedBatches, err := walManager.Recover()
+	uncommittedBatches, err := walManager.Recover()
 	if err != nil {
-		fmt.Println("Error in recovering")
+		fmt.Println("Error in recovering WAL:", err)
 		return
 	}
 
-	for _, batch := range uncommitedBatches {
-		for _, log := range batch.Payload {
-			jsonData, err := json.Marshal(log)
+	// Recover batches that were not committed before a crash.
+	for _, batch := range uncommittedBatches {
+		missingIndexes, err := storage.GetMissingBatchIndexes(
+			batch.BatchID.String(),
+			len(batch.Payload),
+		)
+		if err != nil {
+			fmt.Println("Error checking recovered batch:", err)
+			return
+		}
+
+		for _, index := range missingIndexes {
+			jsonData, err := json.Marshal(batch.Payload[index])
 			if err != nil {
-				return 
+				fmt.Println("Error marshaling recovered log:", err)
+				return
 			}
-			_, err := storage.Write(jsonData)
-			if err != nil {
+
+			if _, err := storage.Write(jsonData); err != nil {
+				fmt.Println("Error replaying recovered log:", err)
 				return
 			}
 		}
 
-		if err := storage.Sync(); err != nil {
-			return
+		if len(missingIndexes) > 0 {
+			if err := storage.Sync(); err != nil {
+				fmt.Println("Error syncing recovered batch:", err)
+				return
+			}
 		}
 
 		if err := walManager.Commit(batch.BatchID.String()); err != nil {
-        fmt.Println("Error committing recovered batch:", err)
-        return
-    }
+			fmt.Println("Error committing recovered batch:", err)
+			return
+		}
 	}
 
+	// Rebuild the in-memory inverted index from persisted segments.
 	if err := logIndex.Rebuild("data"); err != nil {
-		fmt.Println("Failed to rebuild index:", err)
+		fmt.Println("Error rebuilding log index:", err)
+		return
 	}
 
 	logChannel := make(chan WriteJob, 100)
 
-go func() {
-	for job := range logChannel {
-		var writeErr error
-		var batch []StoredLog
+	// Single writer goroutine.
+	go func() {
+		for job := range logChannel {
+			var writeErr error
+			var batch []StoredLog
 
-		for _, s := range job.Req.Streams {
-			stream := streamManager.GetOrCreateStream(s.Stream)
+			for _, s := range job.Req.Streams {
+				stream := streamManager.GetOrCreateStream(s.Stream)
 
-			for _, entry := range s.Values {
-				if len(entry) < 2 {
-					continue
-				}
-
-				record := StoredLog{
-					Ts:       entry[0],
-					Labels:   s.Stream,
-					Msg:      entry[1],
-					StreamID: stream.ID,
-				}
-
-				batch = append(batch, record)
-			}
-		}
-
-		if len(batch) > 0 {
-			batchId, err := walManager.Append(batch)
-			if err != nil {
-				writeErr = err
-			}
-
-			if writeErr == nil {
-				for _, val := range batch {
-					jsonData, err := json.Marshal(val)
-					if err != nil {
-						writeErr = err
-						break
+				for _, entry := range s.Values {
+					if len(entry) < 2 {
+						continue
 					}
 
-					loc, err := storage.Write(jsonData)
-					if err != nil {
-						writeErr = err
-						break
+					record := StoredLog{
+						Ts:       entry[0],
+						Labels:   s.Stream,
+						Msg:      entry[1],
+						StreamID: stream.ID,
 					}
 
-					logIndex.Add(loc, val.Msg)
+					batch = append(batch, record)
 				}
 			}
 
-			if writeErr == nil {
-				writeErr = storage.Sync()
+			if len(batch) > 0 {
+				batchId := uuid.New()
+
+				for i := range batch {
+					batch[i].BatchID = batchId.String()
+					batch[i].BatchIndex = i
+				}
+
+				// Persist batch to WAL before writing segment files.
+				if err := walManager.Append(batchId, batch); err != nil {
+					writeErr = err
+				}
+
+				// Write logs to segment storage.
+				if writeErr == nil {
+					for _, val := range batch {
+						jsonData, err := json.Marshal(val)
+						if err != nil {
+							writeErr = err
+							break
+						}
+
+						loc, err := storage.Write(jsonData)
+						if err != nil {
+							writeErr = err
+							break
+						}
+
+						logIndex.Add(loc, val.Msg)
+					}
+				}
+
+				// Sync segment storage before committing the WAL batch.
+				if writeErr == nil {
+					writeErr = storage.Sync()
+				}
+
+				if writeErr == nil {
+					writeErr = walManager.Commit(batchId.String())
+				}
 			}
 
-			if writeErr == nil {
-				writeErr = walManager.Commit(batchId)
-			}
+			job.Done <- writeErr
 		}
-
-		job.Done <- writeErr
-	}
-}()
+	}()
 
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
-			http.Error(w, "Only get method is allowed", http.StatusMethodNotAllowed)
+			http.Error(w, "Only GET method is allowed", http.StatusMethodNotAllowed)
 			return
 		}
 
 		fmt.Println("Health check ok!")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("ok"))
 	})
 
 	http.HandleFunc("/thor/api/v1/query_range", handleQueryRange)
 
 	http.HandleFunc("/thor/api/v1/push", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "Only post is allowed", http.StatusMethodNotAllowed)
+			http.Error(w, "Only POST is allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		defer r.Body.Close()
@@ -173,12 +205,12 @@ go func() {
 			defer gz.Close()
 
 			if err := json.NewDecoder(gz).Decode(&req); err != nil {
-				http.Error(w, "Invalid json", http.StatusBadRequest)
+				http.Error(w, "Invalid JSON", http.StatusBadRequest)
 				return
 			}
 		} else {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, "Invalid Json", http.StatusBadRequest)
+				http.Error(w, "Invalid JSON", http.StatusBadRequest)
 				return
 			}
 		}
@@ -194,14 +226,17 @@ go func() {
 				http.Error(w, "Failed to persist logs", http.StatusInternalServerError)
 				return
 			}
+
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("ok"))
+			_, _ = w.Write([]byte("ok"))
+
 		default:
 			http.Error(w, "Queue full, try again", http.StatusServiceUnavailable)
 		}
 	})
 
 	fmt.Println("Ingestion server running on http://localhost:8080")
+
 	if err := http.ListenAndServe(":8080", nil); err != nil {
 		fmt.Println("Server error:", err)
 	}

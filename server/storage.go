@@ -5,6 +5,8 @@ import(
 	"os"
 	"path/filepath"
 	"sync"
+	"bufio"
+	"encoding/json"
 )
 
 type LogLocation struct {
@@ -196,4 +198,55 @@ func (sm *SegmentManager) Close() error {
 	err := sm.currentFile.Close()
 	sm.currentFile = nil
 	return err
+}
+
+func (sm *SegmentManager) GetMissingBatchIndexes(batchID string, expectedCount int) ([]int, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	files, err := filepath.Glob(filepath.Join(sm.dir, "segment-*.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+
+	found := make(map[int]bool)
+
+	for _, path := range files {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+
+		scanner := bufio.NewScanner(file)
+
+		for scanner.Scan() {
+			var log StoredLog
+
+			if err := json.Unmarshal(scanner.Bytes(), &log); err != nil {
+				file.Close()
+				return nil, err
+			}
+
+			if log.BatchID == batchID {
+				found[log.BatchIndex] = true
+			}
+		}
+
+		scanErr := scanner.Err()
+		file.Close()
+
+		if scanErr != nil {
+			return nil, scanErr
+		}
+	}
+
+	var missing []int
+
+	for i := 0; i < expectedCount; i++ {
+		if !found[i] {
+			missing = append(missing, i)
+		}
+	}
+
+	return missing, nil
 }
