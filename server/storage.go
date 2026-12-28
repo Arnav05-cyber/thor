@@ -20,6 +20,7 @@ type SegmentManager struct {
 	maxSize int64
 	currentFile *os.File
 	currentName string
+	writer      *bufio.Writer
 	currentNum int
 	currentSize int64
 }
@@ -80,6 +81,7 @@ func (sm *SegmentManager) open(num int) error {
 	}
 
 	sm.currentFile, sm.currentName, sm.currentNum, sm.currentSize = f, name, num, size
+	sm.writer = bufio.NewWriterSize(f, 64*1024)
 	return nil
 }
 
@@ -140,11 +142,16 @@ func truncateToLastNewline(path string, size int64) (int64, error) {
 
 func (sm *SegmentManager) rotate() error {
 	old := sm.currentFile
+	if sm.writer != nil {
+		if err := sm.writer.Flush(); err != nil {
+			return err
+		}
+	}
 	if err := old.Sync(); err != nil {
 		return err
 	}
 	if err := sm.open(sm.currentNum + 1); err != nil {
-		return err // old file is still open and usable
+		return err
 	}
 	return old.Close()
 }
@@ -165,14 +172,18 @@ func (sm *SegmentManager) Write(line []byte) (LogLocation, error) {
 	}
 
 	offset := sm.currentSize
-	payload := append(append([]byte(nil), line...), '\n')
+	
 
-	if _, err := sm.currentFile.Write(payload); err != nil {
-		_ = sm.currentFile.Truncate(sm.currentSize)
+	if _, err := sm.writer.Write(line); err != nil {
+		sm.writer.Reset(sm.currentFile)
+		return LogLocation{}, err
+	}
+	if err := sm.writer.WriteByte('\n'); err != nil {
+		sm.writer.Reset(sm.currentFile)
 		return LogLocation{}, err
 	}
 
-	sm.currentSize += int64(len(payload))
+	sm.currentSize += entrySize
 
 	return LogLocation{
 		Segment: sm.currentName,
@@ -186,6 +197,11 @@ func (sm *SegmentManager) Sync() error {
 	if sm.currentFile == nil {
 		return nil
 	}
+
+	if err := sm.writer.Flush(); err != nil {
+		return err
+	}
+
 	return sm.currentFile.Sync()
 }
 
@@ -195,6 +211,11 @@ func (sm *SegmentManager) Close() error {
 	if sm.currentFile == nil {
 		return nil
 	}
+
+	if err := sm.writer.Flush(); err != nil {
+		return err
+	}
+	sm.writer = nil
 	err := sm.currentFile.Close()
 	sm.currentFile = nil
 	return err
