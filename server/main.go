@@ -1,4 +1,3 @@
-
 package main
 
 import (
@@ -35,6 +34,47 @@ type StoredLog struct {
 
 var logIndex = NewInvertedIndex()
 
+func recoverUncommittedBatches(walManager *WALManager, storage *SegmentManager) error {
+	uncommittedBatches, err := walManager.Recover()
+	if err != nil {
+		return fmt.Errorf("recovering WAL: %w", err)
+	}
+
+	// Recover batches that were not committed before a crash.
+	for _, batch := range uncommittedBatches {
+		missingIndexes, err := storage.GetMissingBatchIndexes(
+			batch.BatchID.String(),
+			len(batch.Payload),
+		)
+		if err != nil {
+			return fmt.Errorf("checking recovered batch %s: %w", batch.BatchID, err)
+		}
+
+		for _, index := range missingIndexes {
+			jsonData, err := json.Marshal(batch.Payload[index])
+			if err != nil {
+				return fmt.Errorf("marshaling recovered log: %w", err)
+			}
+
+			if _, err := storage.Write(jsonData); err != nil {
+				return fmt.Errorf("replaying recovered log: %w", err)
+			}
+		}
+
+		if len(missingIndexes) > 0 {
+			if err := storage.Sync(); err != nil {
+				return fmt.Errorf("syncing recovered batch %s: %w", batch.BatchID, err)
+			}
+		}
+
+		if err := walManager.Commit(batch.BatchID.String()); err != nil {
+			return fmt.Errorf("committing recovered batch %s: %w", batch.BatchID, err)
+		}
+	}
+
+	return nil
+}
+
 func main() {
 	storage, err := NewSegmentManager("data", 1024)
 	if err != nil {
@@ -52,50 +92,11 @@ func main() {
 	}
 	defer walManager.Close()
 
-	uncommittedBatches, err := walManager.Recover()
-	if err != nil {
-		fmt.Println("Error in recovering WAL:", err)
+	if err := recoverUncommittedBatches(walManager, storage); err != nil {
+		fmt.Println("Error during WAL recovery:", err)
 		return
 	}
 
-	// Recover batches that were not committed before a crash.
-	for _, batch := range uncommittedBatches {
-		missingIndexes, err := storage.GetMissingBatchIndexes(
-			batch.BatchID.String(),
-			len(batch.Payload),
-		)
-		if err != nil {
-			fmt.Println("Error checking recovered batch:", err)
-			return
-		}
-
-		for _, index := range missingIndexes {
-			jsonData, err := json.Marshal(batch.Payload[index])
-			if err != nil {
-				fmt.Println("Error marshaling recovered log:", err)
-				return
-			}
-
-			if _, err := storage.Write(jsonData); err != nil {
-				fmt.Println("Error replaying recovered log:", err)
-				return
-			}
-		}
-
-		if len(missingIndexes) > 0 {
-			if err := storage.Sync(); err != nil {
-				fmt.Println("Error syncing recovered batch:", err)
-				return
-			}
-		}
-
-		if err := walManager.Commit(batch.BatchID.String()); err != nil {
-			fmt.Println("Error committing recovered batch:", err)
-			return
-		}
-	}
-
-	// Rebuild the in-memory inverted index from persisted segments.
 	if err := logIndex.Rebuild("data"); err != nil {
 		fmt.Println("Error rebuilding log index:", err)
 		return
