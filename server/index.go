@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"unicode"
@@ -78,11 +79,102 @@ func (idx *InvertedIndex) Add(loc LogLocation, msg string) {
 	idx.addToken(loc)
 }
 
+func tokenizeQuery(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+}
+
 func (idx *InvertedIndex) Search(word string) []LogLocation {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
 	return idx.words[strings.ToLower(word)]
+}
+
+func compareLoc(a, b LogLocation) int {
+	if a.Segment < b.Segment {
+		return -1
+	}
+	if a.Segment > b.Segment {
+		return 1
+	}
+	if a.Offset < b.Offset {
+		return -1
+	}
+	if a.Offset > b.Offset {
+		return 1
+	}
+	return 0
+}
+
+func intersectSorted(a, b []LogLocation) []LogLocation {
+	out := make([]LogLocation, 0, min(len(a), len(b)))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		cmp := compareLoc(a[i], b[j])
+		if cmp == 0 {
+			out = append(out, a[i])
+			i++
+			j++
+		} else if cmp < 0 {
+			i++
+		} else {
+			j++
+		}
+	}
+	return out
+}
+
+func (idx *InvertedIndex) SearchAll(query string) []LogLocation {
+	terms := tokenizeQuery(query)
+	if len(terms) == 0 {
+		return nil
+	}
+
+	unique := make([]string, 0, len(terms))
+	seen := make(map[string]struct{}, len(terms))
+	for _, t := range terms {
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
+			unique = append(unique, t)
+		}
+	}
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	if len(unique) == 1 {
+		locs := idx.words[unique[0]]
+		out := make([]LogLocation, len(locs))
+		copy(out, locs)
+		return out
+	}
+
+	lists := make([][]LogLocation, 0, len(unique))
+	for _, term := range unique {
+		locs := idx.words[term]
+		if len(locs) == 0 {
+			return nil
+		}
+		lists = append(lists, locs)
+	}
+
+	// Shortest posting list first to minimise intersection work
+	sort.Slice(lists, func(i, j int) bool {
+		return len(lists[i]) < len(lists[j])
+	})
+
+	cur := lists[0]
+	for _, next := range lists[1:] {
+		cur = intersectSorted(cur, next)
+		if len(cur) == 0 {
+			return nil
+		}
+	}
+
+	// Copy only if cur still points directly to an internal slice (shouldn't happen with len(unique) > 1)
+	return cur
 }
 
 func (idx *InvertedIndex) Rebuild(dir string) error {
@@ -99,7 +191,7 @@ func (idx *InvertedIndex) Rebuild(dir string) error {
 			continue
 		}
 
-		if !strings.HasSuffix(entry.Name(), ".jsonl") {
+		if !strings.HasSuffix(entry.Name(), ".jsonl") || entry.Name() == "wal.jsonl" {
 			continue
 		}
 
