@@ -19,6 +19,7 @@ import (
 
 func BenchmarkIngestionConcurrent(b *testing.B) {
 	const batchSize = 200
+	const maxGroupSize = 32
 	senderCounts := []int{1, 8, 32}
 
 	for _, senders := range senderCounts {
@@ -50,52 +51,107 @@ func BenchmarkIngestionConcurrent(b *testing.B) {
 				done  chan error
 			}
 
+			type preparedBatch struct {
+				job     benchJob
+				batchID uuid.UUID
+			}
+
 			ch := make(chan benchJob, 100)
 			var writerWG sync.WaitGroup
 			writerWG.Add(1)
 
-			// Current single-writer pipeline: 1 batch = 3 fsyncs.
 			go func() {
 				defer writerWG.Done()
-				for job := range ch {
-					var writeErr error
-					batchID := uuid.New()
-					batchIDStr := batchID.String()
+				var segBuf bytes.Buffer
+				enc := json.NewEncoder(&segBuf)
 
-					for j := range job.batch {
-						job.batch[j].BatchID = batchIDStr
-						job.batch[j].BatchIndex = j
+				for {
+					firstJob, ok := <-ch
+					if !ok {
+						return
 					}
 
-					if err := wm.Append(batchID, job.batch); err != nil {
-						writeErr = err
-					}
-
-					if writeErr == nil {
-						for j := range job.batch {
-							jsonData, err := json.Marshal(job.batch[j])
-							if err != nil {
-								writeErr = err
+					group := []benchJob{firstJob}
+					draining := true
+					for draining && len(group) < maxGroupSize {
+						select {
+						case next, ok := <-ch:
+							if !ok {
+								draining = false
 								break
 							}
-							loc, err := sm.Write(jsonData)
-							if err != nil {
-								writeErr = err
-								break
-							}
-							idx.Add(loc, job.batch[j].Msg)
+							group = append(group, next)
+						default:
+							draining = false
 						}
 					}
 
-					if writeErr == nil {
-						writeErr = sm.Sync()
+					prepared := make([]preparedBatch, 0, len(group))
+					for _, job := range group {
+						batchID := uuid.New()
+						batchIDStr := batchID.String()
+						for j := range job.batch {
+							job.batch[j].BatchID = batchIDStr
+							job.batch[j].BatchIndex = j
+						}
+						prepared = append(prepared, preparedBatch{
+							job:     job,
+							batchID: batchID,
+						})
 					}
 
-					if writeErr == nil {
-						writeErr = wm.Commit(batchIDStr)
+					var groupErr error
+
+					for i := range prepared {
+						if err := wm.AppendNoSync(prepared[i].batchID, prepared[i].job.batch); err != nil {
+							groupErr = err
+							break
+						}
+					}
+					if groupErr == nil {
+						groupErr = wm.Sync()
 					}
 
-					job.done <- writeErr
+					if groupErr == nil {
+						for i := range prepared {
+							for j := range prepared[i].job.batch {
+								segBuf.Reset()
+								if err := enc.Encode(prepared[i].job.batch[j]); err != nil {
+									groupErr = err
+									break
+								}
+								data := bytes.TrimSuffix(segBuf.Bytes(), []byte{'\n'})
+								loc, err := sm.Write(data)
+								if err != nil {
+									groupErr = err
+									break
+								}
+								idx.Add(loc, prepared[i].job.batch[j].Msg)
+							}
+							if groupErr != nil {
+								break
+							}
+						}
+						if groupErr == nil {
+							groupErr = sm.Sync()
+						}
+					}
+
+					if groupErr == nil {
+						for i := range prepared {
+							if err := wm.CommitNoSync(prepared[i].batchID.String()); err != nil {
+								groupErr = err
+								break
+							}
+						}
+						if groupErr == nil {
+							groupErr = wm.Sync()
+						}
+					}
+
+					for i := range prepared {
+						prepared[i].job.done <- groupErr
+					}
 				}
 			}()
 
@@ -338,7 +394,6 @@ func BenchmarkRecoveryTime(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		// Leave the last batch uncommitted to simulate a crash before COMMIT.
 		if batchIdx < numBatches-1 {
 			if err := wm.Commit(batchIDStr); err != nil {
 				b.Fatal(err)
@@ -400,7 +455,6 @@ func BenchmarkRecoveryTime(b *testing.B) {
 func BenchmarkCompressionRatio(b *testing.B) {
 	var rawBytes []byte
 
-	// Try to load real folio logs if available; otherwise fall back to varied synthetic logs.
 	if data, err := os.ReadFile(filepath.Join("..", "agent", "folio-server.out.log")); err == nil && len(data) > 0 {
 		rawBytes = data
 	} else {

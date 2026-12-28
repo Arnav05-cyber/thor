@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
@@ -40,7 +41,9 @@ func recoverUncommittedBatches(walManager *WALManager, storage *SegmentManager) 
 		return fmt.Errorf("recovering WAL: %w", err)
 	}
 
-	// Recover batches that were not committed before a crash.
+	var segBuf bytes.Buffer
+	enc := json.NewEncoder(&segBuf)
+
 	for _, batch := range uncommittedBatches {
 		missingIndexes, err := storage.GetMissingBatchIndexes(
 			batch.BatchID.String(),
@@ -51,12 +54,13 @@ func recoverUncommittedBatches(walManager *WALManager, storage *SegmentManager) 
 		}
 
 		for _, index := range missingIndexes {
-			jsonData, err := json.Marshal(batch.Payload[index])
-			if err != nil {
-				return fmt.Errorf("marshaling recovered log: %w", err)
+			segBuf.Reset()
+			if err := enc.Encode(batch.Payload[index]); err != nil {
+				return fmt.Errorf("encoding recovered log: %w", err)
 			}
 
-			if _, err := storage.Write(jsonData); err != nil {
+			data := bytes.TrimSuffix(segBuf.Bytes(), []byte{'\n'})
+			if _, err := storage.Write(data); err != nil {
 				return fmt.Errorf("replaying recovered log: %w", err)
 			}
 		}
@@ -104,74 +108,148 @@ func main() {
 
 	logChannel := make(chan WriteJob, 100)
 
-	// Single writer goroutine.
+	type preparedBatch struct {
+		job     WriteJob
+		batchID uuid.UUID
+		batch   []StoredLog
+		err     error
+	}
+
+	const maxGroupSize = 32
+
 	go func() {
-		for job := range logChannel {
-			var writeErr error
-			var batch []StoredLog
+		var segBuf bytes.Buffer
+		enc := json.NewEncoder(&segBuf)
 
-			for _, s := range job.Req.Streams {
-				stream := streamManager.GetOrCreateStream(s.Stream)
+		for {
+			firstJob, ok := <-logChannel
+			if !ok {
+				return
+			}
 
-				for _, entry := range s.Values {
-					if len(entry) < 2 {
-						continue
+			group := []WriteJob{firstJob}
+			draining := true
+			for draining && len(group) < maxGroupSize {
+				select {
+				case next, ok := <-logChannel:
+					if !ok {
+						draining = false
+						break
 					}
-
-					record := StoredLog{
-						Ts:       entry[0],
-						Labels:   s.Stream,
-						Msg:      entry[1],
-						StreamID: stream.ID,
-					}
-
-					batch = append(batch, record)
+					group = append(group, next)
+				default:
+					draining = false
 				}
 			}
 
-			if len(batch) > 0 {
-				batchId := uuid.New()
+			prepared := make([]preparedBatch, 0, len(group))
+			hasLogs := false
 
-				for i := range batch {
-					batch[i].BatchID = batchId.String()
-					batch[i].BatchIndex = i
+			for _, job := range group {
+				var batch []StoredLog
+
+				for _, s := range job.Req.Streams {
+					stream := streamManager.GetOrCreateStream(s.Stream)
+
+					for _, entry := range s.Values {
+						if len(entry) < 2 {
+							continue
+						}
+
+						record := StoredLog{
+							Ts:       entry[0],
+							Labels:   s.Stream,
+							Msg:      entry[1],
+							StreamID: stream.ID,
+						}
+						batch = append(batch, record)
+					}
 				}
 
-				// Persist batch to WAL before writing segment files.
-				if err := walManager.Append(batchId, batch); err != nil {
-					writeErr = err
+				var batchID uuid.UUID
+				if len(batch) > 0 {
+					batchID = uuid.New()
+					batchIDStr := batchID.String()
+					for i := range batch {
+						batch[i].BatchID = batchIDStr
+						batch[i].BatchIndex = i
+					}
+					hasLogs = true
 				}
 
-				// Write logs to segment storage.
-				if writeErr == nil {
-					for _, val := range batch {
-						jsonData, err := json.Marshal(val)
-						if err != nil {
-							writeErr = err
+				prepared = append(prepared, preparedBatch{
+					job:     job,
+					batchID: batchID,
+					batch:   batch,
+				})
+			}
+
+			var groupErr error
+
+			if hasLogs {
+				for i := range prepared {
+					if len(prepared[i].batch) == 0 {
+						continue
+					}
+					if err := walManager.AppendNoSync(prepared[i].batchID, prepared[i].batch); err != nil {
+						groupErr = err
+						break
+					}
+				}
+				if groupErr == nil {
+					groupErr = walManager.Sync()
+				}
+			}
+
+			if hasLogs && groupErr == nil {
+				for i := range prepared {
+					for _, val := range prepared[i].batch {
+						segBuf.Reset()
+						if err := enc.Encode(val); err != nil {
+							groupErr = err
 							break
 						}
 
-						loc, err := storage.Write(jsonData)
+						data := bytes.TrimSuffix(segBuf.Bytes(), []byte{'\n'})
+						loc, err := storage.Write(data)
 						if err != nil {
-							writeErr = err
+							groupErr = err
 							break
 						}
 
 						logIndex.Add(loc, val.Msg)
 					}
+					if groupErr != nil {
+						break
+					}
 				}
-
-				// Sync segment storage before committing the WAL batch.
-				if writeErr == nil {
-					writeErr = storage.Sync()
-				}
-
-				if writeErr == nil {
-					writeErr = walManager.Commit(batchId.String())
+				if groupErr == nil {
+					groupErr = storage.Sync()
 				}
 			}
 
-			job.Done <- writeErr
+			if hasLogs && groupErr == nil {
+				for i := range prepared {
+					if len(prepared[i].batch) == 0 {
+						continue
+					}
+					if err := walManager.CommitNoSync(prepared[i].batchID.String()); err != nil {
+						groupErr = err
+						break
+					}
+				}
+				if groupErr == nil {
+					groupErr = walManager.Sync()
+				}
+			}
+
+			for i := range prepared {
+				if len(prepared[i].batch) == 0 {
+					prepared[i].job.Done <- nil
+					continue
+				}
+				prepared[i].job.Done <- groupErr
+			}
 		}
 	}()
 
