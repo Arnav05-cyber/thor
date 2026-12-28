@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"os"
 	"sync"
+	"io"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -178,8 +180,8 @@ func (wm *WALManager) CommitNoSync(batchId string) error {
 }
 
 func (wm *WALManager) Recover() ([]WALRecord, error) {
-	wm.rw.RLock()
-	defer wm.rw.RUnlock()
+	wm.rw.Lock()
+	defer wm.rw.Unlock()
 
 	file, err := os.Open(wm.FilePath)
 	if err != nil {
@@ -191,19 +193,42 @@ func (wm *WALManager) Recover() ([]WALRecord, error) {
 	committed := make(map[uuid.UUID]bool)
 	var order []uuid.UUID
 
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 10*1024*1024)
+	reader := bufio.NewReader(file)
+	var validOffset int64
 
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return nil, readErr
+		}
+		if len(line) == 0 && readErr == io.EOF {
+			break
+		}
+
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			validOffset += int64(len(line))
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 
 		var rec WALRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			continue
+		if err := json.Unmarshal(trimmed, &rec); err != nil {
+			if readErr == io.EOF {
+				if err := wm.FileHandle.Truncate(validOffset); err != nil {
+					return nil, err
+				}
+				if err := wm.FileHandle.Sync(); err != nil {
+					return nil, err
+				}
+				if _, err := wm.FileHandle.Seek(0, io.SeekEnd); err != nil {
+					return nil, err
+				}
+				break
+			}
+			return nil, fmt.Errorf("corrupt WAL record at offset %d: %w", validOffset, err)
 		}
 
 		switch rec.Type {
@@ -215,10 +240,12 @@ func (wm *WALManager) Recover() ([]WALRecord, error) {
 		case RecordTypeCommit:
 			committed[rec.BatchID] = true
 		}
-	}
 
-	if err := scanner.Err(); err != nil {
-		return nil, err
+		validOffset += int64(len(line))
+
+		if readErr == io.EOF {
+			break
+		}
 	}
 
 	var uncommitted []WALRecord
@@ -229,4 +256,20 @@ func (wm *WALManager) Recover() ([]WALRecord, error) {
 	}
 
 	return uncommitted, nil
+}
+
+func (wm *WALManager) Reset() error {
+	wm.rw.Lock()
+	defer wm.rw.Unlock()
+
+	if wm.FileHandle == nil {
+		return nil
+	}
+	if err := wm.FileHandle.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := wm.FileHandle.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return wm.FileHandle.Sync()
 }

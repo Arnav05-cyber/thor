@@ -101,6 +101,11 @@ func main() {
 		return
 	}
 
+	if err := walManager.Reset(); err != nil {
+		fmt.Println("Error resetting WAL:", err)
+		return
+	}
+
 	if err := logIndex.Rebuild("data"); err != nil {
 		fmt.Println("Error rebuilding log index:", err)
 		return
@@ -240,6 +245,16 @@ func main() {
 				}
 				if groupErr == nil {
 					groupErr = walManager.Sync()
+				}
+			}
+
+			const maxWALSize = 10 * 1024 * 1024
+
+			if hasLogs && groupErr == nil {
+				if info, err := walManager.FileHandle.Stat(); err == nil && info.Size() >= maxWALSize {
+					if err := walManager.Reset(); err != nil {
+						fmt.Println("Error resetting WAL:", err)
+					}
 				}
 			}
 
